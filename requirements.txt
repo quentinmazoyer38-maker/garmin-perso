@@ -1,0 +1,4 @@
+mcp==2.3.0
+garminconnect==0.3.22
+uvicorn==0.54.0
+python-multipart>=0.0.9
