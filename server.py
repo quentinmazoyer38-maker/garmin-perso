@@ -3,14 +3,12 @@
 Variables d'environnement (à mettre dans les « secrets » de l'hébergeur, jamais dans le code) :
   CONNECTOR_SECRET  obligatoire. Longue chaîne aléatoire : elle fait partie de l'adresse du connecteur.
   GARMIN_TOKENS     jetons Garmin (obtenus via la page /<secret>/login ou get_tokens.py).
-  GARMIN_EMAIL / GARMIN_PASSWORD   facultatif, à la place des jetons.
-  PORT              port d'écoute (7860 par défaut).
-
-Version 2 (22/12/2026) : filtre par sous-type (VTT, trail...), dernière VO2max connue,
-statut d'entraînement cherché dans plusieurs sources Garmin, option diagnostic.
+  GARMIN_EMAIL / GARMIN_PASSWORD   conseillés : reconnexion automatique quand les jetons expirent.
+  PORT              port d'écoute (7860 par défaut, celui de Hugging Face Spaces).
 """
 import datetime as dt
 import html
+import json
 import math
 import os
 import secrets
@@ -47,35 +45,53 @@ _client: Garmin | None = None
 _pending_mfa: dict = {}
 
 
+def _password_login() -> Garmin:
+    email, pw = os.environ.get("GARMIN_EMAIL"), os.environ.get("GARMIN_PASSWORD")
+    if not (email and pw):
+        raise RuntimeError("Connexion Garmin expirée : ajoute GARMIN_EMAIL et GARMIN_PASSWORD sur l'hébergeur, ou refais la connexion via la page /<secret>/login.")
+    g = Garmin(email, pw, return_on_mfa=True)
+    status, _ = g.login()
+    if status == "needs_mfa":
+        raise RuntimeError("Garmin demande un code de vérification : refais la connexion via la page /<secret>/login.")
+    return g
+
+
 def client() -> Garmin:
+    """Jetons en mémoire d'abord, puis jetons du secret GARMIN_TOKENS, puis e-mail et mot de passe."""
     global _client
     with _lock:
         if _client is not None:
             return _client
         tokens = os.environ.get("GARMIN_TOKENS", "").strip()
-        g = Garmin(os.environ.get("GARMIN_EMAIL"), os.environ.get("GARMIN_PASSWORD"))
+        g = None
         if tokens:
-            g.login(tokens)
-        elif g.username and g.password:
-            status, _ = g.login()
-            if status == "needs_mfa":
-                raise RuntimeError("Garmin demande un code de vérification : connecte-toi via la page /<secret>/login.")
-        else:
-            raise RuntimeError("Pas encore connecté à Garmin : ouvre la page /<secret>/login.")
+            try:
+                g = Garmin()
+                g.login(tokens)
+            except Exception:  # noqa: BLE001  (jetons périmés : on retente avec le mot de passe)
+                g = None
+        if g is None:
+            g = _password_login()
         _client = g
         return g
 
 
 def call(fn, *a, **k):
-    """Appelle Garmin et transforme les erreurs en messages lisibles."""
-    try:
-        return fn(client(), *a, **k)
-    except Exception as e:  # noqa: BLE001
-        global _client
-        if "401" in str(e) or "auth" in str(e).lower():
-            _client = None
-        msg = str(e) if isinstance(e, RuntimeError) and "connect" in str(e) else f"Erreur Garmin : {type(e).__name__}: {str(e)[:300]}"
-        raise ToolError(msg) from None
+    """Appelle Garmin ; si la session a expiré, reconnecte une fois puis réessaie."""
+    global _client
+    for attempt in (1, 2):
+        try:
+            return fn(client(), *a, **k)
+        except Exception as e:  # noqa: BLE001
+            txt = str(e)
+            expired = "401" in txt or "auth" in txt.lower() or "token" in txt.lower()
+            if expired and attempt == 1 and not isinstance(e, RuntimeError):
+                with _lock:
+                    _client = None
+                    os.environ.pop("GARMIN_TOKENS", None)  # ces jetons ne marchent plus
+                continue
+            msg = txt if isinstance(e, RuntimeError) else f"Erreur Garmin : {type(e).__name__}: {txt[:300]}"
+            raise ToolError(msg) from None
 
 
 # ---------- outils ----------
@@ -111,19 +127,8 @@ def _act_summary(a: dict) -> dict:
 @mcp.tool(annotations=RO)
 def list_activities(start_date: str, end_date: str | None = None, activity_type: str | None = None) -> list[dict]:
     """Liste les activités entre deux dates (AAAA-MM-JJ, end_date incluse, par défaut aujourd'hui).
-    activity_type facultatif : running, trail_running, cycling, mountain_biking, hiking, indoor_cardio, rock_climbing, backcountry_skiing..."""
-    end = end_date or dt.date.today().isoformat()
-    kind = (activity_type or "").strip().lower() or None
-    try:
-        acts = call(lambda g: g.get_activities_by_date(start_date, end, kind))
-    except ToolError as e:
-        if not kind or "sub type" not in str(e).lower():
-            raise
-        # Garmin refuse les sous-types : on prend tout et on trie ici.
-        acts = [
-            a for a in call(lambda g: g.get_activities_by_date(start_date, end))
-            if (a.get("activityType") or {}).get("typeKey") == kind
-        ]
+    activity_type facultatif : running, trail_running, cycling, mountain_biking, hiking, indoor_cardio, rock_climbing, backcountry_skiing…"""
+    acts = call(lambda g: g.get_activities_by_date(start_date, end_date or dt.date.today().isoformat(), activity_type))
     return [_act_summary(a) for a in acts]
 
 
@@ -189,7 +194,7 @@ def parse_tcx(raw: bytes, max_points: int = 400) -> dict:
 @mcp.tool(annotations=RO)
 def get_activity_track(activity_id: str, max_points: int = 400) -> dict:
     """Tracé d'une activité, échantillonné : temps, latitude, longitude, altitude, distance cumulée et fréquence cardiaque.
-    Le champ "poly" (lat,lon,alt,dist;...) est prêt à être enregistré comme trace dans l'app Camp de base."""
+    Le champ "poly" (lat,lon,alt,dist;…) est prêt à être enregistré comme trace dans l'app Camp de base."""
     raw = call(lambda g: g.download_activity(activity_id, dl_fmt=Garmin.ActivityDownloadFormat.TCX))
     return parse_tcx(raw, max(20, min(int(max_points), 2000)))
 
@@ -225,104 +230,116 @@ def get_daily_health(date: str) -> dict:
     return out
 
 
-# ---------- forme ----------
-def _dicts(x):
-    """Parcourt une réponse Garmin et renvoie tous les dictionnaires, à toute profondeur."""
-    if isinstance(x, dict):
-        yield x
-        for v in x.values():
-            yield from _dicts(v)
-    elif isinstance(x, list):
-        for v in x:
-            yield from _dicts(v)
-
-
-def _shape(x, depth=0):
-    """Structure d'une réponse (noms des champs et types, sans les valeurs), pour le diagnostic."""
-    if isinstance(x, dict):
-        if depth >= 5:
-            return "{...}"
-        # les identifiants de montre sont masqués
-        return {("<id>" if str(k).isdigit() else str(k)): _shape(v, depth + 1) for k, v in list(x.items())[:40]}
-    if isinstance(x, list):
-        return [f"{len(x)} élément(s)"] + ([_shape(x[0], depth + 1)] if x else [])
-    return "vide" if x is None else type(x).__name__
-
-
-def _find_status(raw, day: str) -> dict | None:
-    """Le relevé de statut le plus récent (au plus tard `day`), où qu'il soit dans la réponse."""
-    found = [d for d in _dicts(raw) if d.get("trainingStatusFeedbackPhrase") or d.get("trainingStatus")]  # 0 = aucun statut
-    found = [d for d in found if str(d.get("calendarDate") or "")[:10] <= day]
-    if not found:
-        return None
-    return max(found, key=lambda d: (str(d.get("calendarDate") or "")[:10], bool(d.get("primaryTrainingDevice"))))
-
-
 @mcp.tool(annotations=RO)
-def get_fitness(date: str | None = None, diagnostic: bool = False) -> dict:
-    """Forme du moment : VO2max (course et vélo), statut d'entraînement, charge, et prédictions de temps de course.
-    La VO2max est la dernière connue à cette date. diagnostic=true ajoute la structure des réponses Garmin (sans les valeurs)."""
+def get_fitness(date: str | None = None) -> dict:
+    """Forme du moment : VO2max (course et vélo), statut d'entraînement, charge, et prédictions de temps de course."""
     d = date or dt.date.today().isoformat()
     out: dict = {"date": d}
-    diag: dict = {}
-
     try:
-        mm = call(lambda g: g.get_max_metrics_latest(d))
+        mm = call(lambda g: g.get_max_metrics(d))
         mm = mm[0] if isinstance(mm, list) and mm else mm or {}
-        diag["vo2max"] = _shape(mm)
-        for key, name in (("generic", "vo2max_course"), ("cycling", "vo2max_velo")):
-            m = mm.get(key) or {}
-            out[name] = m.get("vo2MaxPreciseValue") or m.get("vo2MaxValue")
-            out[f"{name}_date"] = m.get("calendarDate")
+        out["vo2max_course"] = (mm.get("generic") or {}).get("vo2MaxPreciseValue")
+        out["vo2max_velo"] = (mm.get("cycling") or {}).get("vo2MaxPreciseValue")
     except Exception as e:  # noqa: BLE001
         out["vo2max_erreur"] = str(e)[:200]
-
-    # Statut : plusieurs sources, car les montres anciennes ne remplissent pas toutes les mêmes.
-    out["statut_entrainement"] = None
-    start = (dt.date.fromisoformat(d) - dt.timedelta(days=28)).isoformat()
-    sources = {
-        "aggregated": lambda g: g.get_training_status(d),
-        "daily": lambda g: g.get_daily_training_status(d),
-        "weekly": lambda g: g.get_weekly_training_status(start, d),
-    }
-    errors = {}
-    for name, fn in sources.items():
-        if out["statut_entrainement"] is not None and not diagnostic:
-            break
-        try:
-            raw = call(fn)
-        except Exception as e:  # noqa: BLE001
-            errors[name] = str(e)[:200]
-            continue
-        diag[name] = _shape(raw)
-        st = _find_status(raw, d)
-        if st and out["statut_entrainement"] is None:
-            acute = st.get("acuteTrainingLoadDTO") or {}
-            phrase = st.get("trainingStatusFeedbackPhrase")
-            out.update({
-                "statut_entrainement": phrase if phrase else st.get("trainingStatus"),
-                "statut_code": st.get("trainingStatus"),
-                "statut_date": st.get("calendarDate"),
-                "statut_source": name,
-                "charge_7j": st.get("weeklyTrainingLoad"),
-                "charge_7j_min_optimal": st.get("loadTunnelMin"),
-                "charge_7j_max_optimal": st.get("loadTunnelMax"),
-                "charge_aigue": acute.get("dailyTrainingLoadAcute"),
-                "charge_chronique": acute.get("dailyTrainingLoadChronic"),
-            })
-    if errors:
-        out["statut_erreurs"] = errors
-
+    try:
+        ts = call(lambda g: g.get_training_status(d)) or {}
+        recent = (ts.get("mostRecentTrainingStatus") or {}).get("latestTrainingStatusData") or {}
+        first = next(iter(recent.values()), {}) if recent else {}
+        out["statut_entrainement"] = first.get("trainingStatusFeedbackPhrase")
+        lb = (ts.get("mostRecentTrainingLoadBalance") or {}).get("metricsTrainingLoadBalanceDTOMap") or {}
+        fl = next(iter(lb.values()), {}) if lb else {}
+        out["charge"] = {k: fl.get(k) for k in ("monthlyLoadAerobicLow", "monthlyLoadAerobicHigh", "monthlyLoadAnaerobic")}
+        acwr = (first.get("acuteTrainingLoadDTO") or {})
+        out["charge_aigue"] = acwr.get("dailyTrainingLoadAcute")
+        out["charge_chronique"] = acwr.get("dailyTrainingLoadChronic")
+    except Exception as e:  # noqa: BLE001
+        out["statut_erreur"] = str(e)[:200]
     try:
         rp = call(lambda g: g.get_race_predictions()) or {}
-        rp = rp[0] if isinstance(rp, list) and rp else rp or {}
+        rp = rp[0] if isinstance(rp, list) and rp else rp
         f = lambda s: str(dt.timedelta(seconds=round(s))) if s else None  # noqa: E731
         out["predictions"] = {"5km": f(rp.get("time5K")), "10km": f(rp.get("time10K")), "semi": f(rp.get("timeHalfMarathon")), "marathon": f(rp.get("timeMarathon"))}
     except Exception as e:  # noqa: BLE001
         out["predictions_erreur"] = str(e)[:200]
+    return out
 
-    if diagnostic:
-        out["diagnostic"] = diag
+
+# ---------- envoi d'une séance sur la montre (écriture) ----------
+from garminconnect import workout as W  # noqa: E402
+
+_KIND = {"warmup": (W.StepType.WARMUP, "warmup", 1), "run": (W.StepType.INTERVAL, "interval", 3), "interval": (W.StepType.INTERVAL, "interval", 3),
+         "recovery": (W.StepType.RECOVERY, "recovery", 4), "rest": (W.StepType.REST, "rest", 5), "cooldown": (W.StepType.COOLDOWN, "cooldown", 2)}
+_SPORT = {"running": W.RunningWorkout, "cycling": W.CyclingWorkout, "hiking": W.HikingWorkout}
+
+
+def _pace(txt: str) -> float:
+    m, sec = str(txt).strip().split(":")
+    return W.pace_to_mps(int(m), int(sec), "km")
+
+
+def _build(steps: list[dict], order: list[int]) -> tuple[list, int]:
+    out, total = [], 0
+    for st in steps:
+        order[0] += 1
+        kind = str(st.get("kind", "run")).lower()
+        if kind == "repeat":
+            me = order[0]
+            inner, t = _build(st.get("steps") or [], order)
+            n = max(1, int(st.get("times") or 1))
+            out.append(W.create_repeat_group(n, inner, me))
+            total += t * n
+            continue
+        target = None
+        if st.get("pace_slow") and st.get("pace_fast"):
+            target = W.PaceTarget(lower_limit=_pace(st["pace_slow"]), upper_limit=_pace(st["pace_fast"]))
+        elif st.get("hr_zone"):
+            target = W.HeartRateZoneTarget(zone_number=int(st["hr_zone"]))
+        elif st.get("hr_low") and st.get("hr_high"):
+            target = W.CustomHeartRateTarget(lower_limit=float(st["hr_low"]), upper_limit=float(st["hr_high"]))
+        if st.get("distance_m"):
+            step = W.create_targeted_distance_interval_step(float(st["distance_m"]), order[0], target)
+            total += float(st["distance_m"]) / 3.0  # estimation ~ 5:30/km
+        else:
+            secs = float(st.get("duration_s") or 0)
+            step = W.create_targeted_interval_step(secs, order[0], target) if secs else W.create_targeted_interval_step(60, order[0], target)
+            if not secs:  # fin sur appui du bouton tour
+                step.endCondition = {"conditionTypeId": W.ConditionType.LAP_BUTTON, "conditionTypeKey": "lap.button", "displayOrder": 1, "displayable": True}
+                step.endConditionValue = None
+            total += secs or 60
+        sid, skey, sord = _KIND.get(kind, _KIND["run"])
+        step.stepType = {"stepTypeId": sid, "stepTypeKey": skey, "displayOrder": sord}
+        if st.get("note"):
+            step.description = str(st["note"])[:200]
+        out.append(step)
+    return out, int(total)
+
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True))
+def send_workout_to_watch(name: str, steps: list[dict], date: str | None = None, sport: str = "running", description: str | None = None) -> dict:
+    """Crée une séance guidée dans Garmin Connect et la programme à une date (elle arrive sur la montre à la prochaine synchro).
+    sport : running, cycling ou hiking. date : AAAA-MM-JJ (facultatif).
+    steps : liste d'étapes {kind: warmup|run|recovery|rest|cooldown|repeat, duration_s ou distance_m (sinon fin au bouton tour),
+    cible facultative : pace_slow + pace_fast ("5:40", par km) ou hr_zone (1-5) ou hr_low + hr_high (bpm), note}.
+    Pour une répétition : {kind: "repeat", times: 6, steps: [...]}."""
+    cls = _SPORT.get(sport)
+    if not cls:
+        raise ToolError("sport doit être running, cycling ou hiking")
+    try:
+        built, total = _build(steps, [0])
+        wk = cls(workoutName=name[:80], estimatedDurationInSecs=max(60, total), description=description,
+                 workoutSegments=[W.WorkoutSegment(segmentOrder=1, sportType=cls.model_fields["sportType"].default_factory(), workoutSteps=built)])
+    except ToolError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise ToolError(f"Séance mal décrite : {e}") from None
+    created = call(lambda g: g.upload_workout(wk.to_dict()))
+    wid = created.get("workoutId")
+    out = {"workout_id": wid, "nom": name, "programmee_le": None}
+    if date and wid:
+        call(lambda g: g.schedule_workout(wid, date))
+        out["programmee_le"] = date
+    out["info"] = "Synchronise la montre (appli Garmin Connect) pour la recevoir."
     return out
 
 
